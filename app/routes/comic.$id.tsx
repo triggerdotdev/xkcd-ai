@@ -321,6 +321,26 @@ export default function ComicPage({
 }
 
 // --- Realtime progress component ---
+
+interface PanelStatus {
+  status: "queued" | "generating_image" | "generating_video" | "done";
+  label: string;
+}
+
+type RunMetadata = {
+  status?: string;
+  progress?: number;
+  totalPanels?: number;
+  [key: `panel_${number}`]: PanelStatus;
+};
+
+const PANEL_STATUS_ICON: Record<PanelStatus["status"], string> = {
+  queued: "○",
+  generating_image: "◑",
+  generating_video: "◑",
+  done: "●",
+};
+
 function GenerationProgress({
   runId,
   videoId,
@@ -341,14 +361,23 @@ function GenerationProgress({
     },
   });
 
-  const statusMsg =
-    (run?.metadata as { status?: string } | undefined)?.status ?? "Queued…";
-  const progress =
-    (run?.metadata as { progress?: number } | undefined)?.progress ?? 0;
+  const meta = (run?.metadata ?? {}) as unknown as RunMetadata;
+  const statusMsg = meta.status ?? "Queued…";
+  const progress = meta.progress ?? 0;
+  const totalPanels = meta.totalPanels ?? 0;
   const isFailed =
     run?.status === "FAILED" ||
     run?.status === "CRASHED" ||
     run?.status === "TIMED_OUT";
+
+  // Extract per-panel statuses from metadata
+  const panelStatuses: Array<{ index: number } & PanelStatus> = [];
+  for (let i = 0; i < totalPanels; i++) {
+    const panel = meta[`panel_${i}`];
+    if (panel) {
+      panelStatuses.push({ index: i, ...panel });
+    }
+  }
 
   if (error) {
     return (
@@ -359,21 +388,60 @@ function GenerationProgress({
   }
 
   return (
-    <div className="mt-4 p-4 bg-muted rounded-lg space-y-2">
+    <div className="mt-4 p-4 bg-muted rounded-lg space-y-3">
+      {/* Overall status */}
       <div className="flex items-center gap-2">
-        {isFailed ? null : <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />}
+        {!isFailed && (
+          <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
+        )}
         <span className="text-sm font-medium">
           {isFailed ? "Generation failed" : statusMsg}
         </span>
       </div>
+
+      {/* Overall progress bar */}
       {progress > 0 && !isFailed && (
-        <div className="w-full bg-background rounded-full h-2">
+        <div className="w-full bg-background rounded-full h-1.5">
           <div
-            className="bg-primary h-2 rounded-full transition-all duration-500"
+            className="bg-primary h-1.5 rounded-full transition-all duration-700"
             style={{ width: `${Math.min(100, progress)}%` }}
           />
         </div>
       )}
+
+      {/* Per-panel status list */}
+      {panelStatuses.length > 0 && (
+        <div className="space-y-1 pt-1">
+          {panelStatuses.map((panel) => {
+            const isDone = panel.status === "done";
+            const isActive =
+              panel.status === "generating_image" ||
+              panel.status === "generating_video";
+            return (
+              <div
+                key={panel.index}
+                className="flex items-center gap-2 text-xs text-muted-foreground"
+              >
+                {isActive ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />
+                ) : (
+                  <span
+                    className={
+                      isDone ? "text-primary" : "text-muted-foreground"
+                    }
+                  >
+                    {PANEL_STATUS_ICON[panel.status]}
+                  </span>
+                )}
+                <span className={isDone ? "text-foreground" : undefined}>
+                  {panel.label}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {isFailed && (
         <p className="text-destructive text-xs">
           Something went wrong. Please try again.

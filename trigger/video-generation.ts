@@ -1,6 +1,13 @@
-import { task, metadata, logger } from "@trigger.dev/sdk/v3";
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { getThemePrompt } from "../app/lib/themes";
+import { logger, metadata, task } from "@trigger.dev/sdk/v3";
+import { exec } from "node:child_process";
+import { mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { analyzeComic } from "./analyze-comic";
+import { generatePanelClip } from "./generate-panel-clip";
+import { downloadFile, notifyCallback, uploadToR2 } from "./lib";
+
+const execAsync = promisify(exec);
 
 export interface GenerateVideoPayload {
   videoId: string;
@@ -17,216 +24,137 @@ export interface GenerateVideoOutput {
 
 export const generateVideo = task({
   id: "generate-video",
-  maxDuration: 300, // 5 minutes
+  maxDuration: 900, // 15 min — panels run in parallel but we still need headroom
   run: async (payload: GenerateVideoPayload): Promise<GenerateVideoOutput> => {
-    const { videoId, comicId, theme, imageUrl, comicAlt, callbackUrl } =
-      payload;
+    const { videoId, comicId, theme, imageUrl, comicAlt, callbackUrl } = payload;
 
-    logger.info("Starting video generation", { videoId, comicId, theme });
+    logger.info("Starting multi-panel video generation", { videoId, comicId, theme });
 
-    metadata.set("status", "Preparing…");
+    // ------------------------------------------------------------------ //
+    // Step 1: Analyse the comic to identify panels                        //
+    // ------------------------------------------------------------------ //
+    metadata.set("status", "Analysing comic panels…");
     metadata.set("progress", 5);
 
-    // Build the prompt based on theme
-    const prompt = getThemePrompt(theme, comicAlt);
-    logger.info("Generated prompt", { prompt });
+    const panels = await analyzeComic.triggerAndWait({ imageUrl, comicAlt }).unwrap();
 
-    metadata.set("status", "Generating video with xAI…");
+    logger.info(`Comic has ${panels.length} panel(s)`, {
+      panels: panels.map((p) => p.mood),
+    });
+
+    metadata.set("status", `${panels.length} panel(s) identified — generating clips…`);
     metadata.set("progress", 15);
+    metadata.set("totalPanels", panels.length);
 
-    // Step 1: Submit video generation request to xAI
-    const generationId = await submitVideoGeneration(imageUrl, prompt);
-    logger.info("Submitted generation request", { generationId });
+    // Initialise per-panel status in metadata so the UI can show them
+    for (const panel of panels) {
+      metadata.set(`panel_${panel.panelIndex}`, {
+        status: "queued",
+        label: `Panel ${panel.panelIndex + 1}: queued`,
+      });
+    }
 
-    // Step 2: Poll for completion
-    metadata.set("status", "Processing video…");
-    metadata.set("progress", 30);
+    // ------------------------------------------------------------------ //
+    // Step 2: Generate a video clip for each panel — all in parallel      //
+    // ------------------------------------------------------------------ //
+    const clipResults = await generatePanelClip.batchTriggerAndWait(
+      panels.map((panel) => ({
+        payload: {
+          panelIndex: panel.panelIndex,
+          totalPanels: panels.length,
+          description: panel.description,
+          dialogue: panel.dialogue,
+          mood: panel.mood,
+          theme,
+          comicId,
+          videoId,
+        },
+      })),
+    );
 
-    const videoData = await pollForCompletion(generationId);
-    logger.info("Video generation complete, downloading…");
+    // Collect successful clips, ordered by panelIndex
+    const successfulClips = clipResults.runs
+      .filter((run) => run.ok)
+      .map((run) => (run as typeof run & { ok: true }).output)
+      .sort((a, b) => a.panelIndex - b.panelIndex);
 
-    metadata.set("status", "Downloading video…");
-    metadata.set("progress", 70);
+    if (successfulClips.length === 0) {
+      throw new Error("All panel clip generations failed");
+    }
 
-    // Step 3: Download the video
-    const videoBuffer = await downloadVideo(videoData.url);
-    logger.info("Downloaded video", { size: videoBuffer.byteLength });
+    logger.info(
+      `${successfulClips.length}/${panels.length} panel clip(s) generated successfully`,
+    );
 
-    // Step 4: Upload to R2
-    metadata.set("status", "Uploading to storage…");
-    metadata.set("progress", 85);
+    // ------------------------------------------------------------------ //
+    // Step 3: Download all clips to a temp directory                      //
+    // ------------------------------------------------------------------ //
+    metadata.set("status", "Stitching panels into final video…");
+    metadata.set("progress", 80);
 
-    const r2Key = `videos/${comicId}/${videoId}.mp4`;
-    const videoUrl = await uploadToR2(videoBuffer, r2Key);
-    logger.info("Uploaded to R2", { videoUrl });
+    const workDir = `/tmp/xkcd-${videoId}`;
+    await mkdir(workDir, { recursive: true });
 
-    // Step 5: Notify the app via callback
-    metadata.set("status", "Finalizing…");
-    metadata.set("progress", 95);
+    try {
+      const clipPaths: string[] = [];
 
-    await notifyCallback(callbackUrl, { status: "completed", videoUrl });
+      for (const clip of successfulClips) {
+        const clipPath = join(workDir, `panel-${clip.panelIndex}.mp4`);
+        logger.info(`Downloading clip ${clip.panelIndex}`, { clipUrl: clip.clipUrl });
+        const buffer = await downloadFile(clip.clipUrl);
+        await writeFile(clipPath, buffer);
+        clipPaths.push(clipPath);
+      }
 
-    metadata.set("status", "Complete!");
-    metadata.set("progress", 100);
+      // ---------------------------------------------------------------- //
+      // Step 4: Stitch with ffmpeg                                        //
+      // ---------------------------------------------------------------- //
+      const finalVideoPath = join(workDir, "output.mp4");
 
-    return { videoUrl };
+      if (clipPaths.length === 1) {
+        // Single panel — just re-encode for consistency
+        const { stderr } = await execAsync(
+          `ffmpeg -i "${clipPaths[0]}" -c:v libx264 -c:a aac -movflags +faststart "${finalVideoPath}" -y`,
+        );
+        logger.info("ffmpeg single clip", { stderr: stderr.slice(-500) });
+      } else {
+        // Multiple panels — concat via the concat demuxer
+        const concatList = clipPaths.map((p) => `file '${p}'`).join("\n");
+        const concatPath = join(workDir, "concat.txt");
+        await writeFile(concatPath, concatList);
+
+        const { stderr } = await execAsync(
+          `ffmpeg -f concat -safe 0 -i "${concatPath}" -c:v libx264 -c:a aac -movflags +faststart "${finalVideoPath}" -y`,
+        );
+        logger.info("ffmpeg concat complete", { stderr: stderr.slice(-500) });
+      }
+
+      // ---------------------------------------------------------------- //
+      // Step 5: Upload stitched video to R2                               //
+      // ---------------------------------------------------------------- //
+      metadata.set("status", "Uploading final video…");
+      metadata.set("progress", 92);
+
+      const finalBuffer = await readFile(finalVideoPath);
+      const r2Key = `videos/${comicId}/${videoId}.mp4`;
+      const videoUrl = await uploadToR2(finalBuffer, r2Key);
+      logger.info("Final video uploaded", { videoUrl });
+
+      // ---------------------------------------------------------------- //
+      // Step 6: Notify the app                                            //
+      // ---------------------------------------------------------------- //
+      metadata.set("status", "Finalising…");
+      metadata.set("progress", 97);
+
+      await notifyCallback(callbackUrl, { status: "completed", videoUrl });
+
+      metadata.set("status", "Complete!");
+      metadata.set("progress", 100);
+
+      return { videoUrl };
+    } finally {
+      // Always clean up temp files, even on error
+      await rm(workDir, { recursive: true, force: true });
+    }
   },
 });
-
-// --- xAI Grok Video API ---
-
-interface VideoSubmitResponse {
-  request_id: string;
-}
-
-interface VideoPollResponse {
-  status: "pending" | "done" | "expired";
-  video?: {
-    url: string;
-    duration: number;
-    respect_moderation: boolean;
-  };
-  model?: string;
-}
-
-async function submitVideoGeneration(
-  imageUrl: string,
-  prompt: string,
-): Promise<string> {
-  const apiKey = process.env.XAI_API_KEY;
-  if (!apiKey) throw new Error("XAI_API_KEY is not set");
-
-  const response = await fetch("https://api.x.ai/v1/videos/generations", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "grok-imagine-video",
-      prompt,
-      image: { url: imageUrl },
-      duration: 5,
-      aspect_ratio: "16:9",
-      resolution: "720p",
-    }),
-  });
-
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`xAI video generation failed: ${response.status} ${error}`);
-  }
-
-  const data = (await response.json()) as VideoSubmitResponse;
-  return data.request_id;
-}
-
-async function pollForCompletion(
-  generationId: string,
-): Promise<{ url: string }> {
-  const apiKey = process.env.XAI_API_KEY;
-  const maxAttempts = 60; // 5 minutes with 5s intervals
-  const interval = 5000;
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    await sleep(interval);
-
-    const response = await fetch(
-      `https://api.x.ai/v1/videos/${generationId}`,
-      {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
-      },
-    );
-
-    if (!response.ok) {
-      throw new Error(`Failed to poll generation status: ${response.status}`);
-    }
-
-    const data = (await response.json()) as VideoPollResponse;
-    logger.info("Poll result", { status: data.status, attempt });
-
-    if (data.status === "done" && data.video?.url) {
-      return { url: data.video.url };
-    }
-
-    if (data.status === "expired") {
-      throw new Error("Video generation request expired");
-    }
-
-    // Update progress based on time elapsed
-    const progressPct = Math.min(
-      30 + Math.floor((attempt / maxAttempts) * 40),
-      68,
-    );
-    await metadata.set("progress", progressPct);
-  }
-
-  throw new Error("Video generation timed out");
-}
-
-async function downloadVideo(url: string): Promise<Buffer> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to download video: ${response.status}`);
-  }
-  const arrayBuffer = await response.arrayBuffer();
-  return Buffer.from(arrayBuffer);
-}
-
-async function uploadToR2(videoBuffer: Buffer, key: string): Promise<string> {
-  const endpoint = process.env.R2_ENDPOINT;
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
-  const bucket = process.env.R2_BUCKET_NAME ?? "xkcd-ai-videos";
-  const publicUrl = process.env.R2_PUBLIC_URL ?? "";
-
-  if (!endpoint || !accessKeyId || !secretAccessKey) {
-    throw new Error("R2 credentials are not configured");
-  }
-
-  const client = new S3Client({
-    region: "auto",
-    endpoint,
-    credentials: { accessKeyId, secretAccessKey },
-  });
-
-  await client.send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      Body: videoBuffer,
-      ContentType: "video/mp4",
-    }),
-  );
-
-  return `${publicUrl}/${key}`;
-}
-
-async function notifyCallback(
-  callbackUrl: string,
-  body: { status: "completed" | "failed"; videoUrl?: string; error?: string },
-): Promise<void> {
-  const secret = process.env.WEBHOOK_SECRET;
-
-  const response = await fetch(callbackUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-webhook-secret": secret ?? "",
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!response.ok) {
-    logger.warn("Callback notification failed", {
-      status: response.status,
-      url: callbackUrl,
-    });
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
